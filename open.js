@@ -39,13 +39,40 @@ async function open(){
 }
 open().catch(()=>{info.textContent='Unable to open. Check your internet connection and use the complete private link.'})
 async function journal({read,save,seal,decode}){
- let url, offline=false
- async function route(){
-  const r=await fetch('https://api.github.com/repos/soylee22/ascent/contents/endpoint.txt?ref=relay',{cache:'no-store',signal:AbortSignal.timeout(7000)})
-  if(!r.ok)throw Error()
-  const t=await decode(atob((await r.json()).content))
-  if(!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(t.url))throw Error()
-  url=t.url
+ let url
+ async function remote(changes){
+  if(!url){
+   const r=await fetch('./store.bin',{cache:'no-store',signal:AbortSignal.timeout(8000)})
+   if(!r.ok)throw Error()
+   const config=await decode(pack(new Uint8Array(await r.arrayBuffer())))
+   if(new URL(config.url).origin!=='https://firestore.googleapis.com')throw Error()
+   url=config.url
+  }
+  const request=(endpoint,opts)=>fetch(endpoint,{credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(12000),...opts})
+  for(let retry=0;retry<6;retry++){
+   const r=await request(url)
+   if(!r.ok)throw Error()
+   const doc=await r.json()
+   const {values}=await decode(doc.fields.payload.stringValue)
+   if(!values||typeof values!=='object'||Array.isArray(values))throw Error()
+   let dirty=false
+   for(const [k,v] of changes){
+    if(!/^x[\w-]{1,60}$/.test(k)||typeof v!=='string'||v.length>1800)throw Error()
+    if((values[k]??'')===v)continue
+    dirty=true
+    if(v==='')delete values[k];else values[k]=v
+   }
+   if(!dirty)return values
+   const payload=await seal({values})
+   const write=await request(url+'?currentDocument.updateTime='+encodeURIComponent(doc.updateTime),{
+    method:'PATCH',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({fields:{payload:{stringValue:payload}}})
+   })
+   if(write.ok)return values
+   if(![400,409,412].includes(write.status))throw Error()
+   await new Promise(ok=>setTimeout(ok,100+Math.random()*300))
+  }
+  throw Error()
  }
  const local=async()=>{let snapshot=await read('cache-v1');return snapshot?decode(snapshot):{data:{},pending:{}}}
  const commit=async s=>save('cache-v1',await seal(s))
@@ -59,22 +86,16 @@ async function journal({read,save,seal,decode}){
   })
   let outgoing=Object.entries(st.pending).slice(0,100)
   try{
-   if(!url)await route()
-   const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')
-   const r=await fetch(url+'/journal',{method:'POST',body:await seal({time:Date.now(),nonce,changes:outgoing}),credentials:'omit',redirect:'error',signal:AbortSignal.timeout(13000)})
-   if(!r.ok)throw Error()
-   const obj=await decode(await r.text())
-   if(obj.nonce!==nonce)throw Error()
+   const values=await remote(outgoing)
    return await lock(async()=>{
     let state=await local()
     for(const [k,v] of outgoing)if(state.pending[k]===v)delete state.pending[k]
-    state.data=obj.values
+    state.data=values
     for(let [k,v] of Object.entries(state.pending))if(v==='')delete state.data[k];else state.data[k]=v
     await commit(state)
     return {value:state.data,offline:Object.keys(state.pending).length>0}
    })
   }catch{
-   url=null
    return {value:st.data,offline:true}
   }
  }
